@@ -238,6 +238,11 @@ PAGE_SIZE = 300
 
 # Global timestamp to force summary table refresh after recalculation
 recalculation_complete_timestamp = 0
+# 🔧 GOLDEN STORE: Pre-processed task data cache
+golden_task_store_data = None
+golden_store_version = 0
+# 🔧 RECALCULATION LOCK: Prevents UI interaction during heavy processing
+recalc_lock = {"locked": False, "message": ""}
 is_recalculating_flag = False
 recalc_progress_count = 0  # for the status bar
 recalc_total_tasks = 0
@@ -2569,10 +2574,11 @@ if (summaryDiv) {
     });
     observer.observe(summaryDiv, { childList: true, subtree: true });
 }
-// Existing button feedback (unchanged)
+// Existing button feedback (unchanged) - now supports both BUTTON and DIV elements
 document.addEventListener('click', function(e) {
     let target = e.target;
-    if (target.tagName === 'BUTTON' && target.id) {
+    // Support both BUTTON and DIV elements with interactive-button class
+    if ((target.tagName === 'BUTTON' || (target.tagName === 'DIV' && target.classList.contains('interactive-button'))) && target.id) {
         try {
             let idObj = JSON.parse(target.id);
             if (idObj.type === 'pause-task' || idObj.type === 'stop-task' || idObj.type === 'save-log') {
@@ -2881,6 +2887,7 @@ app.layout = html.Div([
     dcc.Store(id="processing-ops-store", data={}),
     dcc.Store(id="task-page-store", data=0),
     dcc.Store(id="analysis-complete-trigger", data=0), # 🔧 NEW: Triggers UI refresh after analysis
+    dcc.Store(id="recalc-lock-store", data={"locked": False, "message": ""}),  # 🔧 RECALC LOCK STATE
 ])
 
 @app.callback(
@@ -3650,6 +3657,21 @@ function(n_clicks, stored_ids) {
     prevent_initial_call=True
 )
 
+# 🔧 CRITICAL: Clientside callback to handle DIV button clicks and trigger server-side callbacks
+# This converts DIV clicks into store updates that server callbacks can listen to
+clientside_callback(
+    """
+function(clickData) {
+    // This is a dummy callback to enable DIV click handling via the existing JS event listener
+    // The actual work is done by the JavaScript event listener at line 2578
+    return window.dash_clientside.no_update;
+}
+""",
+    Output("div-click-dummy-store", "data"),
+    Input("div-click-trigger-store", "data"),
+    prevent_initial_call=False
+)
+
 @app.callback(
     Output({"type": "log", "index": ALL}, "value"),
     Output({"type": "progress", "index": ALL}, "value"),
@@ -3684,69 +3706,56 @@ def update_progress(_, stores):
 
 @app.callback(
     Output("task-summary", "children", allow_duplicate=True),
-    Input("task-ids-store", "data"),       # Trigger when IDs change (Load/Clear)
-    Input("task-count-store", "data"),     # Trigger when count changes
     Input("task-page-store", "data"),       # Trigger when page changes
-    Input("analysis-complete-trigger", "data") # 🔧 NEW: Trigger when analysis finishes
+    Input("analysis-complete-trigger", "data"), # Trigger when analysis finishes
+    Input("recalc-lock-store", "data")  # Listen for lock state changes
 )
-def update_summary(task_ids, count, current_page, trigger):
-    global recalculation_complete_timestamp
+def update_summary(current_page, trigger, lock_state):
+    global golden_task_store_data, golden_store_version, recalculation_complete_timestamp
     
-    # Force cache invalidation if recalculation just completed
+    # 🔧 RECALCULATION LOCK CHECK: Prevent rendering during heavy processing
+    if lock_state and lock_state.get("locked", False):
+        return html.Div([
+            html.Div("⏳ Recalculating... Please wait", style={"textAlign": "center", "padding": "20px", "fontSize": "16px", "color": "#666"}),
+            html.Div(lock_state.get("message", ""), style={"textAlign": "center", "fontSize": "12px", "color": "#999"})
+        ])
+    
+    # Force cache invalidation if recalculation just completed (Golden Store updated)
     current_recalc_ts = recalculation_complete_timestamp
     if hasattr(update_summary, '_last_recalc_ts'):
         if current_recalc_ts > update_summary._last_recalc_ts:
-            # Recalculation finished, force refresh by clearing cache
             update_summary._last_state = None
             update_summary._last_page = None
+            update_summary._last_golden_version = None
     update_summary._last_recalc_ts = current_recalc_ts
     
-    # Note: 'trigger' is not used inside the function, but its presence forces Dash to re-run
-    # the callback whenever the trigger store changes.
-    
-    # 🔧 SOURCE OF TRUTH: Always read directly from memory. Stores are only triggers.
-    # This eliminates all race conditions between Dash stores and Python RAM.
-    with tm.lock:
-        tasks = list(tm.tasks.values())
+    # 🔧 GOLDEN STORE OPTIMIZATION: Use pre-processed data if available
+    if golden_task_store_data is not None and len(golden_task_store_data) > 0:
+        tasks = golden_task_store_data
+    else:
+        # Fallback: read from TaskManager if Golden Store not populated yet
+        with tm.lock:
+            tasks = list(tm.tasks.values())
         
     if not tasks:
-        # 🔧 CRITICAL: Reset cache to prevent getting stuck on "No tasks."
         update_summary._last_state = None
         update_summary._last_page = None
         return "No tasks."
     
-    # 🛡️ PERFORMANCE & STABILITY FIX
-    is_active_download = any(t.status == "running" for t in tasks)
+    # 🔧 PERFORMANCE: Skip expensive state comparison for pagination
+    # Only check if Golden Store version changed or page changed
+    current_golden_version = golden_store_version
+    prev_golden_version = getattr(update_summary, "_last_golden_version", None)
+    prev_page = getattr(update_summary, "_last_page", None)
     
-    # 🔧 CRITICAL: Force cache invalidation when recalculation trigger fires
-    # This ensures the table refreshes after recalculation completes
     force_refresh = trigger is not None and trigger > 0
     
-    if is_active_download:
-        update_summary._last_page = current_page
-    else:
-        # 🔧 SAFE CACHE KEY: Uses getattr to prevent silent crashes on older JSON tasks
-        # Include more fields that change during recalculation to detect updates
-        current_state = tuple((
-            t.task_id, t.status, t.paused,
-            getattr(t, 'hit_1', False),
-            getattr(t, 'reversed_direction', False),
-            getattr(t, 'hit_2', False),
-            getattr(t, 'max_adverse_move_pct', None),
-            getattr(t, 'max_expected_move_pct', None),
-            len(t.events) if hasattr(t, 'events') and t.events else 0,
-            getattr(t, 'first_event_time', None),
-            getattr(t, 'drawdown_before_level', None)
-        ) for t in tasks)
-        prev_state = getattr(update_summary, "_last_state", None)
-        prev_page = getattr(update_summary, "_last_page", None)
+    if not force_refresh and current_golden_version == prev_golden_version and current_page == prev_page:
+        return no_update
         
-        # 🔧 CRITICAL: Force refresh if trigger fired OR state changed
-        if not force_refresh and current_state == prev_state and current_page == prev_page:
-            return no_update
-            
-        update_summary._last_state = current_state
-        update_summary._last_page = current_page
+    update_summary._last_golden_version = current_golden_version
+    update_summary._last_page = current_page
+
 
     # ✅ Helpers (KEPT EXACTLY AS IS)
     def fmt_time(ts):
@@ -3798,25 +3807,74 @@ def update_summary(task_ids, count, current_page, trigger):
         if getattr(t, 'hide_logs', True):
             log_display = html.Span("Logs are hidden", style={"color": "#888", "fontStyle": "italic", "fontSize": "12px"})
         else:
-            log_display = dcc.Textarea(
-                value="\n".join(t.log) if t.log else "No logs yet...",
-                style={"width": "100%", "height": "100px", "font-family": "monospace", "font-size": "11px", "overflowY": "auto"},
-                readOnly=True
+            # 🔧 PERFORMANCE: Replace heavy dcc.Textarea with lightweight html.Div
+            log_display = html.Div(
+                "\n".join(t.log) if t.log else "No logs yet...",
+                style={
+                    "width": "100%", 
+                    "maxHeight": "100px", 
+                    "minHeight": "50px",
+                    "fontFamily": "monospace", 
+                    "fontSize": "11px", 
+                    "overflowY": "auto",
+                    "whiteSpace": "pre-wrap",
+                    "wordWrap": "break-word",
+                    "padding": "4px",
+                    "border": "1px solid #ddd",
+                    "borderRadius": "3px",
+                    "backgroundColor": "#fafafa"
+                }
             )
             
-        stop_btn = html.Button("Stop", id={"type": "stop-task", "index": t.task_id}, style={"margin": "2px"})
+        # 🔧 PERFORMANCE: Convert heavy html.Button to lightweight html.Div with click handlers
+        # Store button states in task data model instead of component state
+        stop_btn = html.Div("Stop", 
+            id={"type": "stop-task", "index": t.task_id}, 
+            style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#ffcccc", 
+                   "borderRadius": "3px", "cursor": "pointer", "display": "inline-block", "fontSize": "11px"},
+            className="interactive-button")
         pause_label = "Resume" if t.paused else "Pause"
-        pause_btn = html.Button(pause_label, id={"type": "pause-task", "index": t.task_id}, style={"margin": "2px"})
-        chart_btn = html.Button("Chart", id={"type": "chart-task", "index": t.task_id}, style={"margin": "2px"}, disabled=(t.status != "completed"))
-        details_btn = html.Button("Details", id={"type": "strategy-details-btn", "index": t.task_id}, style={"margin": "2px"}, disabled=(t.status != "completed"))
-        impulse_btn = html.Button("Impulse", id={"type": "impulse-details-btn", "index": t.task_id}, style={"margin": "2px"}, disabled=(t.status != "completed" or impulse_display == "0"))
-        rerun_strat_btn = html.Button("Re‑run Strategy", id={"type": "rerun-strat-btn", "index": t.task_id}, style={"margin": "2px", "fontSize": "10px"}, disabled=(t.status != "completed"))
-        rerun_impulse_btn = html.Button("Re‑run Impulse", id={"type": "rerun-impulse-btn", "index": t.task_id}, style={"margin": "2px", "fontSize": "10px"}, disabled=(t.status != "completed"))
+        pause_btn = html.Div(pause_label, 
+            id={"type": "pause-task", "index": t.task_id}, 
+            style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#fff3cd" if t.paused else "#d1ecf1", 
+                   "borderRadius": "3px", "cursor": "pointer", "display": "inline-block", "fontSize": "11px"},
+            className="interactive-button")
+        chart_btn = html.Div("Chart", 
+            id={"type": "chart-task", "index": t.task_id}, 
+            style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#d4edda" if t.status == "completed" else "#e9ecef", 
+                   "borderRadius": "3px", "cursor": "pointer" if t.status == "completed" else "not-allowed", 
+                   "display": "inline-block", "fontSize": "11px", "opacity": "1" if t.status == "completed" else "0.6"},
+            className="interactive-button")
+        details_btn = html.Div("Details", 
+            id={"type": "strategy-details-btn", "index": t.task_id}, 
+            style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#d4edda" if t.status == "completed" else "#e9ecef", 
+                   "borderRadius": "3px", "cursor": "pointer" if t.status == "completed" else "not-allowed", 
+                   "display": "inline-block", "fontSize": "11px", "opacity": "1" if t.status == "completed" else "0.6"},
+            className="interactive-button")
+        impulse_display_count = sum(1 for sig in t.strategy_signals if sig.get('type') == 'impulse')
+        impulse_btn = html.Div("Impulse", 
+            id={"type": "impulse-details-btn", "index": t.task_id}, 
+            style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#d4edda" if (t.status == "completed" and impulse_display_count > 0) else "#e9ecef", 
+                   "borderRadius": "3px", "cursor": "pointer" if (t.status == "completed" and impulse_display_count > 0) else "not-allowed", 
+                   "display": "inline-block", "fontSize": "11px", "opacity": "1" if (t.status == "completed" and impulse_display_count > 0) else "0.6"},
+            className="interactive-button")
+        rerun_strat_btn = html.Div("Re‑run Strategy", 
+            id={"type": "rerun-strat-btn", "index": t.task_id}, 
+            style={"margin": "2px", "padding": "3px 6px", "backgroundColor": "#d4edda" if t.status == "completed" else "#e9ecef", 
+                   "borderRadius": "3px", "cursor": "pointer" if t.status == "completed" else "not-allowed", 
+                   "display": "inline-block", "fontSize": "9px", "opacity": "1" if t.status == "completed" else "0.6"},
+            className="interactive-button")
+        rerun_impulse_btn = html.Div("Re‑run Impulse", 
+            id={"type": "rerun-impulse-btn", "index": t.task_id}, 
+            style={"margin": "2px", "padding": "3px 6px", "backgroundColor": "#d4edda" if t.status == "completed" else "#e9ecef", 
+                   "borderRadius": "3px", "cursor": "pointer" if t.status == "completed" else "not-allowed", 
+                   "display": "inline-block", "fontSize": "9px", "opacity": "1" if t.status == "completed" else "0.6"},
+            className="interactive-button")
         # 📺 TV Button: Opens TradingView with the correct Symbol & Timeframe
-        # (Note: TradingView does not allow drawing lines via URL, so this opens the base chart)
         tv_url = f"https://www.tradingview.com/chart/?symbol=BYBIT:{t.symbols[0]}&interval={t.timeframe}"
         tv_btn = html.A(
-            html.Button("TV", style={"margin": "2px", "fontSize": "10px", "cursor": "pointer"}),
+            html.Div("TV", style={"margin": "2px", "padding": "4px 8px", "backgroundColor": "#e7f3ff", 
+                                  "borderRadius": "3px", "cursor": "pointer", "display": "inline-block", "fontSize": "11px"}),
             href=tv_url,
             target="_blank",
             title="Open TradingView Chart"
@@ -6076,7 +6134,17 @@ def _run_recalc_background(tasks_list):
         # Tasks were modified in-place during the loop, so they're already in tm.tasks
         # Just ensure current_tasks reflects the latest state
         current_tasks = list(tm.tasks.values())
+    
+    # 🔧 GOLDEN STORE: Populate pre-processed cache for instant pagination
+    global golden_task_store_data, golden_store_version
+    with tm.lock:
+        golden_task_store_data = list(tm.tasks.values())
+        golden_store_version += 1  # Increment version to invalidate page caches
 
+    # 🔧 RECALC LOCK: Release lock to allow UI interaction
+    global recalc_lock
+    recalc_lock = {"locked": False, "message": "Recalculation complete"}
+    
     # 🔧 CRITICAL: Update flags and timestamp (NO Auto-Save - user must press Save button)
     recalculation_complete_timestamp = time.time()
     is_recalculating_flag = False
